@@ -1,6 +1,6 @@
 /* Saarthi service worker. It keeps only the public app shell (HTML, CSS, JS, icons) so the app opens fast.
    It never stores a server answer: requests to the server are POST and cross-origin, and are not touched here. */
-const VERSION = 'saarthi-shell-1.0.0';
+const VERSION = 'saarthi-shell-1.0.1';
 const SHELL = ['./', 'index.html', 'styles.css', 'config.js', 'core.js', 'today.js', 'views.js', 'settings.js', 'manifest.json', 'icons/icon.svg', 'icons/icon-192.png'];
 self.addEventListener('install', e => { e.waitUntil(caches.open(VERSION).then(c => c.addAll(SHELL)).then(() => self.skipWaiting())); });
 self.addEventListener('activate', e => { e.waitUntil(caches.keys().then(keys => Promise.all(keys.filter(k => k !== VERSION).map(k => caches.delete(k)))).then(() => self.clients.claim())); });
