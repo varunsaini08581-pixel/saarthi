@@ -142,6 +142,23 @@ function aiNote(e) { const m = { AI_LIMIT: 'AI limit aaj ke liye khatam. Request
 function copyText(text) { (navigator.clipboard ? navigator.clipboard.writeText(text) : Promise.reject()).then(() => toast('Copied'), () => { const t = h('textarea', { value: text }); document.body.appendChild(t); t.select(); try { document.execCommand('copy'); toast('Copied'); } catch (e) { toast('Copy did not work. Select the text by hand.', null, true); } t.remove(); }); }
 function download(name, text, type) { const a = h('a', { href: URL.createObjectURL(new Blob([text], { type: type || 'application/json' })), download: name }); document.body.appendChild(a); a.click(); setTimeout(() => { URL.revokeObjectURL(a.href); a.remove(); }, 500); }
 
+/* ---------- fingerprint (WebAuthn) helpers. Phone only. ---------- */
+const b64uEnc = buf => btoa(String.fromCharCode(...new Uint8Array(buf))).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+const b64uDec = s => { s = s.replace(/-/g, '+').replace(/_/g, '/'); while (s.length % 4) s += '='; return Uint8Array.from(atob(s), c => c.charCodeAt(0)); };
+function fpSupported() { return !!(window.PublicKeyCredential && navigator.credentials && /Android/i.test(navigator.userAgent)); }
+function fpOn() { return fpSupported() && LS.get('sa_fp', false) === true; }
+async function fpAssert(challenge, credId) {
+  const c = await navigator.credentials.get({ publicKey: { challenge: b64uDec(challenge), rpId: location.hostname, allowCredentials: [{ type: 'public-key', id: b64uDec(credId) }], userVerification: 'required', timeout: 60000 } });
+  if (!c) throw { code: 'CANCELLED', message: 'Fingerprint cancelled.' };
+  return { cred_id: b64uEnc(c.rawId), client_data: b64uEnc(c.response.clientDataJSON), authenticator_data: b64uEnc(c.response.authenticatorData), signature: b64uEnc(c.response.signature) };
+}
+/* purpose 'private' or 'check'. Resolves true when the fingerprint was accepted, false when the person should use the PIN. */
+async function fpVerify(purpose) {
+  if (!fpOn()) return false;
+  try { const c = await api('passkey.challenge', { purpose }, { noRetry: true }); const a = await fpAssert(c.challenge, c.cred_id); await api('passkey.verify', Object.assign({ purpose }, a), { noRetry: true }); return true; }
+  catch (e) { if (e.code === 'NO_PASSKEY') LS.set('sa_fp', false); if (e.name !== 'NotAllowedError' && e.code !== 'CANCELLED') toast((e.message || 'Fingerprint did not work.') + ' Use your PIN.', null, true); return false; }
+}
+
 /* ---------- lock, pairing, session ---------- */
 function lockNow(msg) { S.session = ''; SS.del('sa_session'); S.data = null; sheetStack.slice().forEach(s => s.close()); renderLock(msg); }
 function setTheme(t) { document.documentElement.setAttribute('data-theme', t); LS.set('sa_theme', t); const m = document.querySelector('meta[name=theme-color]'); if (m) m.setAttribute('content', t === 'light' ? '#F4F6FB' : '#0B132B'); }
@@ -165,14 +182,30 @@ function renderLock(msg) {
     }
   };
   pin.addEventListener('keydown', e => { if (e.key === 'Enter') go(); }); btn.addEventListener('click', go);
+  const fpBtn = (S.device && fpOn()) ? h('button', { class: 'btn primary lg block', type: 'button' }, 'Unlock with fingerprint') : null;
+  const fpGo = async () => {
+    if (!fpBtn || fpBtn.disabled) return; err.textContent = ''; fpBtn.disabled = true;
+    try {
+      const c = await post({ action: 'auth.passkeyChallenge', device: S.device });
+      const a = await fpAssert(c.challenge, c.cred_id);
+      const d = await post({ action: 'auth.passkeyUnlock', args: a, device: S.device });
+      S.session = d.session; SS.set('sa_session', d.session); startApp(); return;
+    } catch (e) {
+      if (e.code === 'NO_PASSKEY') { LS.set('sa_fp', false); fpBtn.remove(); err.textContent = 'Fingerprint unlock is off for this device. Use your PIN.'; }
+      else if (e.code === 'NO_DEVICE') { S.device = ''; LS.del('sa_device'); renderLock('This device is no longer connected. Pair it again with a new code.'); return; }
+      else if (e.name !== 'NotAllowedError' && e.code !== 'CANCELLED') err.textContent = (e.message || 'Fingerprint did not work.') + ' You can use your PIN.';
+    }
+    if (fpBtn) fpBtn.disabled = false;
+  };
+  if (fpBtn) fpBtn.addEventListener('click', fpGo);
   const draft = h('textarea', { class: 'input', placeholder: 'Type a thought to keep it. It is saved on this device and sent after you unlock.', 'aria-label': 'Quick draft' });
   const saveDraft = h('button', { class: 'btn soft block', text: 'Keep this draft', onclick: () => { const t = draft.value.trim(); if (!t) return; S.drafts.push({ id: 'c_' + rid(), text: t, at: Date.now() }); LS.set('sa_drafts', S.drafts); draft.value = ''; count.textContent = S.drafts.length + ' draft' + (S.drafts.length === 1 ? '' : 's') + ' waiting on this device'; } });
   const count = h('div', { class: 'xs muted', text: S.drafts.length ? S.drafts.length + ' draft' + (S.drafts.length === 1 ? '' : 's') + ' waiting on this device' : '' });
   app.replaceChildren(h('div', { class: 'lock' }, h('div', { class: 'box' }, h('div', { class: 'logo', text: 'S' }), h('h1', { text: 'Saarthi' }),
     !navigator.onLine ? h('div', { class: 'banner bad' }, 'No internet. You can keep a draft below; it stays on this device until you are back online.') : null,
     S.device ? null : h('p', { class: 'muted small', text: 'New device. Make a pairing code from your Sheet (Saarthi menu > Make a pairing code) or from Settings on a device that is already connected.' }),
-    code, pin, err, btn, h('div', { class: 'col' }, draft, saveDraft, count))));
-  setTimeout(() => (code || pin).focus(), 50);
+    fpBtn, fpBtn ? h('div', { class: 'xs muted', text: 'or use your PIN' }) : null, code, pin, err, fpBtn ? btn.classList.remove('primary') || btn : btn, h('div', { class: 'col' }, draft, saveDraft, count))));
+  if (fpBtn && navigator.onLine) setTimeout(fpGo, 300); else setTimeout(() => (code || pin).focus(), 50);
 }
 async function flushDrafts() {
   if (!S.drafts.length || flushDrafts.running || !S.session) return; flushDrafts.running = true;
@@ -199,10 +232,11 @@ function go(route) { if (location.hash === '#/' + route) render(); else location
 /* ---------- privacy mode: the server leaves Personal and Private data out, so it is not even in the browser ---------- */
 async function togglePrivacy() {
   if (!S.privacy) { S.privacy = true; LS.set('sa_privacy', true); LS.del('sa_cache'); if (S.data) { S.data.privacy = true; const hideA = x => x.area !== 'Personal'; ['tasks', 'goals', 'projects', 'categories', 'routines', 'ideas', 'decisions'].forEach(k => { S.data[k] = (S.data[k] || []).filter(hideA); }); S.data.tasks = S.data.tasks.filter(t => !t.tag_private); S.data.messages = []; S.data.private_open = false; } S.dash.data = null; if (['personal', 'coach', 'reviews', 'noticed', 'notes'].includes(S.route)) go('today'); else render(); api('private.lock', {}).catch(() => {}); refresh(true); toast('Privacy mode is on. Personal and Private items are hidden.'); return; }
-  const pin = await askPin('Turn Privacy mode off', 'Enter your PIN to show Personal and Private items again.'); if (!pin) return;
-  try { await api('pin.check', { pin }, { noRetry: true }); S.privacy = false; LS.set('sa_privacy', false); LS.del('sa_cache'); S.dash.data = null; await refresh(); toast('Privacy mode is off.'); } catch (e) { toast(e.message, null, true); }
+  let ok = await fpVerify('check'); let pin = null;
+  if (!ok) { pin = await askPin('Turn Privacy mode off', 'Enter your PIN to show Personal and Private items again.'); if (!pin) return; }
+  try { if (!ok) await api('pin.check', { pin }, { noRetry: true }); S.privacy = false; LS.set('sa_privacy', false); LS.del('sa_cache'); S.dash.data = null; await refresh(); toast('Privacy mode is off.'); } catch (e) { toast(e.message, null, true); }
 }
-async function unlockPrivate() { const pin = await askPin('Show Private items', 'Private items stay open for 10 minutes on this device.'); if (!pin) return false; try { await api('private.unlock', { pin }, { noRetry: true }); await refresh(); return true; } catch (e) { toast(e.message, null, true); return false; } }
+async function unlockPrivate() { if (await fpVerify('private')) { await refresh(); return true; } const pin = await askPin('Show Private items', 'Private items stay open for 10 minutes on this device.'); if (!pin) return false; try { await api('private.unlock', { pin }, { noRetry: true }); await refresh(); return true; } catch (e) { toast(e.message, null, true); return false; } }
 
 /* ---------- shell ---------- */
 const NAV = [['today', 'Today', 'today'], ['business', 'Business', 'biz'], ['personal', 'Personal', 'per'], ['dash', 'Dashboard', 'dash'], ['more', 'More', 'more']];
